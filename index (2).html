@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>슬럼프 AI 판정</title>
+<style>
+  body { font-family: -apple-system, sans-serif; margin: 0; padding: 12px; background: #f4f4f4; }
+  h2 { margin: 4px 0 12px; font-size: 20px; }
+  .box { background: #fff; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+  label { display: block; font-size: 14px; margin: 6px 0 2px; color: #333; }
+  input[type=number], input[type=text] { width: 100%; box-sizing: border-box; padding: 8px; font-size: 16px; border: 1px solid #ccc; border-radius: 6px; }
+  .row { display: flex; gap: 8px; }
+  .row > div { flex: 1; }
+  button { width: 100%; padding: 12px; font-size: 16px; border: none; border-radius: 6px; background: #1a56c4; color: #fff; margin-top: 8px; }
+  button.sub { background: #666; }
+  canvas { width: 100%; border-radius: 6px; background: #ddd; }
+  #result { font-size: 15px; line-height: 1.7; white-space: pre-line; }
+  .big { font-size: 22px; font-weight: bold; }
+  .ok { color: #1a7f37; } .warn { color: #b36b00; } .bad { color: #c00; }
+  input[type=range] { width: 100%; }
+  .small { font-size: 12px; color: #777; }
+</style>
+</head>
+<body>
+<h2>슬럼프 AI 판정</h2>
+
+<div class="box">
+  <label>철판 실제 크기 (mm)</label>
+  <div class="row">
+    <div><input type="number" id="plateW" value="500" placeholder="가로"></div>
+    <div><input type="number" id="plateH" value="500" placeholder="세로"></div>
+  </div>
+  <p class="small">사진은 위에서 수직으로, 철판이 화면에 꽉 차도록 촬영</p>
+  <label>Teachable Machine 모델 주소 (선택)</label>
+  <input type="text" id="tmUrl" value="https://teachablemachine.withgoogle.com/models/G6VXB03pB/" placeholder="https://teachablemachine.withgoogle.com/models/XXXX/">
+  <input type="file" id="file" accept="image/*" capture="environment" style="display:none">
+  <button onclick="document.getElementById('file').click()">사진 촬영 / 선택</button>
+</div>
+
+<div class="box">
+  <canvas id="cv"></canvas>
+  <p class="small">사진 위 시료 가운데를 한 번 터치하면 그 지점부터 시료 영역을 찾습니다.</p>
+  <label>색 허용 범위 <span id="thVal"></span></label>
+  <input type="range" id="th" min="10" max="120" value="45">
+  <label>잔여물 제거 강도 <span id="opVal"></span></label>
+  <input type="range" id="op" min="0" max="30" value="8">
+  <button class="sub" onclick="analyze()">다시 분석</button>
+</div>
+
+<div class="box"><div id="result">사진을 선택하면 결과가 표시됩니다.</div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+<script>
+// ===== 설정 =====
+const MAX_W = 640;                 // 분석용 축소 폭
+const RATIO_WARN = 1.20;           // 주의 기준 (최장/반대쪽)
+const RATIO_BAD  = 1.50;           // 전단 슬럼프 기준
+const CLASS_KO = { true: '정상', shear: '전단', collapse: '붕괴' };
+
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const fileEl = document.getElementById('file'), thEl = document.getElementById('th');
+let img = null, tmModel = null, tmLoadedUrl = '';
+
+// 저장된 입력값 복원
+try {
+  ['plateW','plateH','tmUrl'].forEach(id => { const v = localStorage.getItem(id); if (v) document.getElementById(id).value = v; });
+} catch(e) {}
+['plateW','plateH','tmUrl'].forEach(id => document.getElementById(id).addEventListener('change', e => { try { localStorage.setItem(id, e.target.value); } catch(_) {} }));
+
+let seed = null;                   // 사용자가 터치한 시료 기준점 (분석 좌표계)
+const opEl = document.getElementById('op');
+thEl.oninput = () => { document.getElementById('thVal').textContent = thEl.value; };
+opEl.oninput = () => { document.getElementById('opVal').textContent = opEl.value; };
+thEl.onchange = analyze; opEl.onchange = analyze;
+thEl.oninput(); opEl.oninput();
+
+fileEl.onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image();
+  im.onload = () => { img = im; seed = null; analyze(); };
+  im.src = URL.createObjectURL(f);
+};
+
+// 캔버스 터치 → 시료 기준점 지정
+cv.addEventListener('click', e => {
+  if (!img) return;
+  const r = cv.getBoundingClientRect();
+  seed = { x: Math.round((e.clientX - r.left) * cv.width / r.width), y: Math.round((e.clientY - r.top) * cv.height / r.height) };
+  analyze();
+});
+
+// ===== 메인 분석 =====
+async function analyze() {
+  if (!img) return;
+  const scale = Math.min(1, MAX_W / img.width);
+  cv.width = Math.round(img.width * scale); cv.height = Math.round(img.height * scale);
+  ctx.drawImage(img, 0, 0, cv.width, cv.height);
+
+  const W = cv.width, H = cv.height;
+  const data = ctx.getImageData(0, 0, W, H).data;
+  const tol = +thEl.value;
+  const s = seed || { x: W >> 1, y: H >> 1 };   // 터치 없으면 화면 중앙을 기준점으로
+
+  // 1) 기준점 주변 색을 대표색으로 삼아 비슷한 색을 영역 확장(Flood fill)
+  let comp = growRegion(data, W, H, s.x, s.y, tol);
+  if (!comp) { show('시료를 찾지 못했습니다. 시료 가운데를 터치하거나 허용 범위를 조정해 주세요.'); return; }
+
+  // 1-1) 열림 연산(침식→팽창)으로 얇게 묻은 자국·꼬리 제거 후, 기준점이 포함된 덩어리만 다시 추출
+  const opN = +opEl.value;
+  if (opN > 0) {
+    const opened = opening(comp.mask, W, H, opN);
+    const re = pickComponent(opened, W, H, s.x, s.y);
+    if (re) comp = re;
+  }
+  // 영역이 화면의 60% 이상이면 철판까지 번진 것으로 보고 경고
+  const leak = comp.n > W * H * 0.6 ? `\n<span class="warn">※ 시료 영역이 철판까지 번졌습니다. 색 허용 범위를 낮춰 주세요.</span>` : '';
+
+  // 2) 중심(무게중심) 및 상하좌우 끝까지 거리 (픽셀)
+  // 중심: 터치한 지점(콘이 있던 자리) 사용, 터치 없으면 무게중심
+  const cx = seed ? seed.x : Math.round(comp.sx / comp.n), cy = seed ? seed.y : Math.round(comp.sy / comp.n);
+  const m = comp.mask;
+  const up = cy - comp.minY, down = comp.maxY - cy, left = cx - comp.minX, right = comp.maxX - cx;
+
+  // 4) mm 환산 (철판이 화면에 꽉 찬 것을 전제)
+  const mmX = (+document.getElementById('plateW').value || 500) / W;
+  const mmY = (+document.getElementById('plateH').value || 500) / H;
+  const D = { '상': up * mmY, '하': down * mmY, '좌': left * mmX, '우': right * mmX };
+  const opp = { '상':'하', '하':'상', '좌':'우', '우':'좌' };
+  // 상/하, 좌/우 각 쌍에서 긴 쪽 ÷ 짧은 쪽을 구해 더 큰 비율을 채택
+  let maxDir = '상', ratio = 0;
+  for (const k of ['상', '좌']) {
+    const a = D[k], b = D[opp[k]];
+    const r = Math.max(a, b) / Math.max(Math.min(a, b), 1);
+    if (r > ratio) { ratio = r; maxDir = a >= b ? k : opp[k]; }
+  }
+
+  // 5) Teachable Machine 유형 판정 (주소가 있을 때만)
+  let aiClass = null, aiLine = '';
+  const url = document.getElementById('tmUrl').value.trim();
+  if (url) {
+    try {
+      if (!tmModel || tmLoadedUrl !== url) {
+        const base = url.endsWith('/') ? url : url + '/';
+        tmModel = await tmImage.load(base + 'model.json', base + 'metadata.json'); tmLoadedUrl = url;
+      }
+      const pred = await tmModel.predict(img);
+      pred.sort((a, b) => b.probability - a.probability);
+      const top = pred[0]; aiClass = top.className;
+      aiLine = `\nAI 유형: <b>${CLASS_KO[aiClass] || aiClass}</b> (${(top.probability*100).toFixed(0)}%)`;
+    } catch (e) { aiLine = `\nAI 모델 로드 실패: 주소를 확인해 주세요.`; }
+  }
+
+  // 6) 최종 판정 (AI 유형 + 방향 비율 결합)
+  let grade, cls;
+  if (aiClass === 'collapse') { grade = '붕괴 슬럼프 (재시험)'; cls = 'bad'; }
+  else if (aiClass === 'shear' || ratio >= RATIO_BAD) { grade = maxDir + ' 방향 전단 슬럼프 (재시험)'; cls = 'bad'; }
+  else if (ratio >= RATIO_WARN) { grade = '주의'; cls = 'warn'; }
+  else { grade = '정상'; cls = 'ok'; }
+
+  // 7) 화면에 표시
+  drawOverlay(m, W, H, cx, cy, up, down, left, right);
+  show(`<span class="big ${cls}">${grade}</span>\n`
+    + `상 ${D['상'].toFixed(0)}mm / 하 ${D['하'].toFixed(0)}mm / 좌 ${D['좌'].toFixed(0)}mm / 우 ${D['우'].toFixed(0)}mm\n`
+    + `최장 ${maxDir}: 반대쪽 대비 ${(ratio*100).toFixed(0)}%\n`
+    + `퍼짐 폭: 가로 ${(D['좌']+D['우']).toFixed(0)}mm, 세로 ${(D['상']+D['하']).toFixed(0)}mm`
+    + aiLine + leak);
+}
+
+// 기준점에서 비슷한 색으로 영역 확장 (BFS Flood fill)
+function growRegion(data, W, H, sx0, sy0, tol) {
+  // 기준점 주변 7x7 평균색을 대표색으로 사용
+  let r = 0, g = 0, b = 0, c = 0;
+  for (let y = sy0 - 3; y <= sy0 + 3; y++) for (let x = sx0 - 3; x <= sx0 + 3; x++) {
+    if (x < 0 || y < 0 || x >= W || y >= H) continue;
+    const k = (y*W + x) * 4; r += data[k]; g += data[k+1]; b += data[k+2]; c++;
+  }
+  r /= c; g /= c; b /= c;
+  const tol2 = tol * tol * 3;
+  const near = k => { const dr = data[k*4]-r, dg = data[k*4+1]-g, db = data[k*4+2]-b; return dr*dr + dg*dg + db*db <= tol2; };
+
+  const mask = new Uint8Array(W * H), qx = new Int32Array(W * H), qy = new Int32Array(W * H);
+  let head = 0, tail = 0, n = 0, sx = 0, sy = 0, minX = W, maxX = 0, minY = H, maxY = 0;
+  const start = sy0*W + sx0; if (!near(start)) return null;
+  qx[tail] = sx0; qy[tail] = sy0; tail++; mask[start] = 1;
+  while (head < tail) {
+    const x = qx[head], y = qy[head]; head++; n++; sx += x; sy += y;
+    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+    const nb = [[x+1,y],[x-1,y],[x,y+1],[x,y-1]];
+    for (const [nx, ny] of nb) {
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const k = ny*W + nx; if (!mask[k] && near(k)) { mask[k] = 1; qx[tail] = nx; qy[tail] = ny; tail++; }
+    }
+  }
+  if (n < W * H * 0.005) return null;      // 너무 작으면 무효
+  // 영역 안의 구멍 메우기: 각 행에서 좌우 끝 사이를 채움 (단순 처리)
+  for (let y = minY; y <= maxY; y++) {
+    let a = -1, bb = -1;
+    for (let x = minX; x <= maxX; x++) if (mask[y*W + x]) { if (a < 0) a = x; bb = x; }
+    if (a >= 0) for (let x = a; x <= bb; x++) mask[y*W + x] = 1;
+  }
+  return { n, sx, sy, mask, minX, maxX, minY, maxY };
+}
+
+// 열림 연산: n회 침식 후 n회 팽창 (4방향 이웃 기준)
+function opening(mask, W, H, n) {
+  let a = mask;
+  for (let i = 0; i < n; i++) a = morph(a, W, H, true);
+  for (let i = 0; i < n; i++) a = morph(a, W, H, false);
+  return a;
+}
+function morph(src, W, H, erode) {
+  const out = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const k = y*W + x;
+    const u = y > 0 ? src[k-W] : 0, d = y < H-1 ? src[k+W] : 0, l = x > 0 ? src[k-1] : 0, r = x < W-1 ? src[k+1] : 0;
+    out[k] = erode ? (src[k] & u & d & l & r) : (src[k] | u | d | l | r);
+  }
+  return out;
+}
+
+// 마스크에서 기준점(sx,sy)을 포함하는 덩어리 하나만 추출 (없으면 기준점에 가장 가까운 덩어리)
+function pickComponent(mask, W, H, sx, sy) {
+  const seen = new Uint8Array(W * H), qx = new Int32Array(W * H), qy = new Int32Array(W * H);
+  let best = null, bestDist = Infinity;
+  for (let st = 0; st < W * H; st++) {
+    if (!mask[st] || seen[st]) continue;
+    let head = 0, tail = 0, n = 0, sxs = 0, sys = 0, minX = W, maxX = 0, minY = H, maxY = 0, hasSeed = false;
+    const pts = [];
+    qx[tail] = st % W; qy[tail] = (st / W) | 0; tail++; seen[st] = 1;
+    while (head < tail) {
+      const x = qx[head], y = qy[head]; head++; n++; sxs += x; sys += y; pts.push(y*W + x);
+      if (x === sx && y === sy) hasSeed = true;
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+      const nb = [[x+1,y],[x-1,y],[x,y+1],[x,y-1]];
+      for (const [nx, ny] of nb) {
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const k = ny*W + nx; if (mask[k] && !seen[k]) { seen[k] = 1; qx[tail] = nx; qy[tail] = ny; tail++; }
+      }
+    }
+    const cx = sxs / n, cy = sys / n, dist = hasSeed ? -1 : Math.hypot(cx - sx, cy - sy);
+    if (dist < bestDist) { bestDist = dist; best = { n, sx: sxs, sy: sys, pts, minX, maxX, minY, maxY }; }
+  }
+  if (!best || best.n < W * H * 0.005) return null;
+  const m = new Uint8Array(W * H); for (const p of best.pts) m[p] = 1;
+  return { n: best.n, sx: best.sx, sy: best.sy, mask: m, minX: best.minX, maxX: best.maxX, minY: best.minY, maxY: best.maxY };
+}
+
+function drawOverlay(m, W, H, cx, cy, up, down, left, right) {
+  const id = ctx.getImageData(0, 0, W, H), d = id.data;
+  for (let i = 0; i < W * H; i++) if (m[i]) { d[i*4] = d[i*4]*0.5 + 128; d[i*4+1] *= 0.5; d[i*4+2] *= 0.5; }
+  ctx.putImageData(id, 0, 0);
+  ctx.strokeStyle = '#ff0'; ctx.lineWidth = 3; ctx.beginPath();
+  ctx.moveTo(cx, cy - up); ctx.lineTo(cx, cy + down); ctx.moveTo(cx - left, cy); ctx.lineTo(cx + right, cy); ctx.stroke();
+  ctx.fillStyle = '#0f0'; ctx.beginPath(); ctx.arc(cx, cy, 5, 0, 7); ctx.fill();
+}
+
+function show(html) { document.getElementById('result').innerHTML = html; }
+</script>
+</body>
+</html>
